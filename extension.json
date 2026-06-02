@@ -1,0 +1,334 @@
+// ==UserScript==
+// @name         通用超星学习通 PDF 课件自动嗅探与下载助手
+// @license MIT
+// @namespace    http://tampermonkey.net/
+// @version      1.3
+// @description  自动发现并提取学习通页面中的 PDF 课件下载链接，提供控制面板进行单个或批量下载。
+// @author       风雨梦呓
+// @match        *://*.chaoxing.com/*
+// @match        *://*.edu.cn/*
+// @match        *://*.nbdlib.cn/*
+// @match        *://*.hnsyu.net/*
+// @match        *://*.gdhkmooc.com/*
+
+// @grant        GM_addStyle
+// @run-at       document-start
+// @downloadURL https://update.greasyfork.org/scripts/570126/%E9%80%9A%E7%94%A8%E8%B6%85%E6%98%9F%E5%AD%A6%E4%B9%A0%E9%80%9A%20PDF%20%E8%AF%BE%E4%BB%B6%E8%87%AA%E5%8A%A8%E5%97%85%E6%8E%A2%E4%B8%8E%E4%B8%8B%E8%BD%BD%E5%8A%A9%E6%89%8B.user.js
+// @updateURL https://update.greasyfork.org/scripts/570126/%E9%80%9A%E7%94%A8%E8%B6%85%E6%98%9F%E5%AD%A6%E4%B9%A0%E9%80%9A%20PDF%20%E8%AF%BE%E4%BB%B6%E8%87%AA%E5%8A%A8%E5%97%85%E6%8E%A2%E4%B8%8E%E4%B8%8B%E8%BD%BD%E5%8A%A9%E6%89%8B.meta.js
+// ==/UserScript==
+
+(function() {
+    'use strict';
+
+    // 存储已发现的 PDF 链接（有序，方便批量处理）
+    const foundPdfUrls = [];
+    // 用于去重
+    const urlSet = new Set();
+
+    // ID前缀，防止冲突
+    const PREFIX = 'cxxnt-';
+
+    // --- 1. UI 注入：创建控制面板 ---
+    const panelId = `${PREFIX}panel`;
+    const listId = `${PREFIX}list`;
+    const countId = `${PREFIX}count`;
+
+    function createPanel() {
+        if (document.getElementById(panelId)) return;
+
+        const panel = document.createElement('div');
+        panel.id = panelId;
+        panel.innerHTML = `
+            <div class="${PREFIX}header">
+                <span class="${PREFIX}title">📄 课件 PDF 嗅探器</span>
+                <span id="${countId}" class="${PREFIX}count">已发现 0 个</span>
+            </div>
+            <div id="${listId}" class="${PREFIX}list">
+                </div>
+            <div class="${PREFIX}footer">
+                <button id="${PREFIX}download-all" class="${PREFIX}btn ${PREFIX}btn-primary">全部下载</button>
+                <button id="${PREFIX}close" class="${PREFIX}btn ${PREFIX}btn-secondary">关闭面板</button>
+            </div>
+        `;
+        document.body.appendChild(panel);
+
+        // 绑定底部按钮事件
+        document.getElementById(`${PREFIX}download-all`).addEventListener('click', downloadAll);
+        document.getElementById(`${PREFIX}close`).addEventListener('click', togglePanel);
+    }
+
+    // 切换面板显示/隐藏
+    function togglePanel() {
+        const panel = document.getElementById(panelId);
+        if (panel) {
+            const isHidden = panel.style.display === 'none';
+            panel.style.display = isHidden ? 'flex' : 'none';
+        }
+    }
+
+    // 注入 CSS 样式
+    GM_addStyle(`
+        #${panelId} {
+            position: fixed;
+            bottom: 20px;
+            right: 20px;
+            z-index: 2147483647; /* 使用最大 z-index */
+            width: 320px;
+            max-height: 400px;
+            background: #ffffff;
+            border-radius: 8px;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.3);
+            display: flex; /* 默认隐藏，发现文件后显示 */
+            flex-direction: column;
+            overflow: hidden;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            border: 1px solid #ddd;
+        }
+        .${PREFIX}header {
+            background: #f5f5f5;
+            padding: 10px 15px;
+            border-bottom: 1px solid #ddd;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        .${PREFIX}title {
+            font-weight: bold;
+            font-size: 14px;
+            color: #333;
+        }
+        .${PREFIX}count {
+            font-size: 12px;
+            color: #666;
+            background: #eee;
+            padding: 2px 6px;
+            border-radius: 10px;
+        }
+        .${PREFIX}list {
+            flex: 1;
+            overflow-y: auto;
+            padding: 10px;
+        }
+        .${PREFIX}list::-webkit-scrollbar {
+            width: 6px;
+        }
+        .${PREFIX}list::-webkit-scrollbar-thumb {
+            background: #ccc;
+            border-radius: 3px;
+        }
+        .${PREFIX}item {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 8px;
+            border-bottom: 1px solid #eee;
+            gap: 10px;
+        }
+        .${PREFIX}item:last-child {
+            border-bottom: none;
+        }
+        .${PREFIX}url {
+            font-size: 12px;
+            color: #2196F3;
+            text-decoration: none;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            flex: 1;
+        }
+        .${PREFIX}item-btn {
+            background: #4CAF50;
+            color: white;
+            border: none;
+            padding: 4px 8px;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 11px;
+            text-decoration: none;
+        }
+        .${PREFIX}footer {
+            padding: 10px 15px;
+            border-top: 1px solid #ddd;
+            background: #f9f9f9;
+            display: flex;
+            gap: 10px;
+            justify-content: flex-end;
+        }
+        .${PREFIX}btn {
+            border: none;
+            padding: 6px 12px;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 12px;
+            font-weight: bold;
+        }
+        .${PREFIX}btn-primary {
+            background: #2196F3;
+            color: white;
+        }
+        .${PREFIX}btn-primary:hover {
+            background: #1976D2;
+        }
+        .${PREFIX}btn-secondary {
+            background: #e0e0e0;
+            color: #333;
+        }
+        .${PREFIX}btn-secondary:hover {
+            background: #d5d5d5;
+        }
+    `);
+
+    // --- 2. 核心逻辑：添加跳转按钮到列表 ---
+    function addFileToList(url) {
+        if (urlSet.has(url)) return;
+        urlSet.add(url);
+        foundPdfUrls.push(url);
+
+        createPanel();
+
+        const list = document.getElementById(listId);
+        const countSpan = document.getElementById(countId);
+
+        // 更新计数
+        countSpan.innerText = `已发现 ${foundPdfUrls.length} 个`;
+
+        // 创建列表项
+        const item = document.createElement('div');
+        item.className = `${PREFIX}item`;
+
+        // 文件名截取（使用URL最后一段，或编号）
+        let fileName;
+        try {
+            fileName = url.split('/').pop().split('?')[0];
+            if (fileName.length > 20) fileName = fileName.substring(0, 10) + '...' + fileName.slice(-7);
+        } catch (e) {
+            fileName = `课件_${foundPdfUrls.length}`;
+        }
+
+        item.innerHTML = `
+            <a href="${url}" target="_blank" class="${PREFIX}url" title="${url}">${fileName}</a >
+            <a href="${url}" target="_blank" download class="${PREFIX}item-btn">查看</a >
+        `;
+
+        list.appendChild(item);
+        console.log('%c[PDF Sniffer] 捕获成功:', 'color: #4CAF50; font-weight: bold;', url);
+    }
+
+    // --- 3. 批量下载逻辑 ---
+    function downloadAll() {
+        if (foundPdfUrls.length === 0) {
+            alert('还没有发现 PDF 文件哦！请尝试刷新或点击课件。');
+            return;
+        }
+
+        if (!confirm(`确定要下载已发现的 ${foundPdfUrls.length} 个 PDF 文件吗？\n浏览器可能会提示“允许下载多个文件”，请点击“允许”。`)) {
+            return;
+        }
+
+        // 使用延迟队列下载，防止浏览器拦截
+        let delay = 0;
+        foundPdfUrls.forEach((url, index) => {
+            setTimeout(() => {
+                const a = document.createElement('a');
+                a.href = url;
+                // try to set a filename, though browser support varies for cross-origin
+                const rawName = url.split('/').pop().split('?')[0] || `file_${index+1}.pdf`;
+                a.download = rawName;
+                a.target = '_blank'; // 对抗某些强制预览的设置
+                document.body.appendChild(a);
+                a.click();
+
+                // 延时移除 DOM
+                setTimeout(() => document.body.removeChild(a), 100);
+
+                console.log(`[PDF Sniffer] 正在触发第 ${index + 1}/${foundPdfUrls.length} 个下载`);
+            }, delay);
+
+            // 每个下载之间间隔 800 毫秒，这是一个相对稳妥的数值
+            delay += 800;
+        });
+    }
+
+    // --- 4. 拦截引擎：嗅探请求内容 (保持原样) ---
+
+    //正则匹配规则
+    const pdfRegex = /https?:\/\/[^"\s]+\.pdf[^"\s]*/g;
+    //清洗URL方法
+    const cleanUrl = (url) => url.replace(/\\/g, '');
+
+    // 方案 A: 拦截 XMLHttpRequest
+    const originalOpen = XMLHttpRequest.prototype.open;
+    const originalSend = XMLHttpRequest.prototype.send;
+
+    XMLHttpRequest.prototype.send = function() {
+        this.addEventListener('load', function() {
+            try {
+                const responseText = this.responseText;
+                if (responseText && responseText.includes('.pdf')) {
+                    const matches = responseText.match(pdfRegex);
+                    if (matches) {
+                        matches.forEach(url => addFileToList(cleanUrl(url)));
+                    }
+                }
+            } catch (err) { }
+        });
+        return originalSend.apply(this, arguments);
+    };
+
+    // 方案 B: 拦截 fetch
+    const originalFetch = window.fetch;
+    window.fetch = async (...args) => {
+        const response = await originalFetch(...args);
+        const clone = response.clone();
+
+        clone.text().then(text => {
+            if (text.includes('.pdf')) {
+                const matches = text.match(pdfRegex);
+                if (matches) {
+                    matches.forEach(url => addFileToList(cleanUrl(url)));
+                }
+            }
+        }).catch(() => {});
+
+        return response;
+    };
+
+    // 方案 C: 静态扫描
+    function scanStaticLinks() {
+        const bodyText = document.body.innerHTML;
+        const matches = bodyText.match(pdfRegex);
+        if (matches) {
+            matches.forEach(url => addFileToList(cleanUrl(url)));
+        }
+    }
+
+    // 方案 D: 扫描全局配置变量 (学习通特有补丁)
+    function scanWindowConfig() {
+        try {
+            if (window.config && window.config.pdf) {
+                addFileToList(cleanUrl(window.config.pdf));
+            }
+            if (window.attachments && Array.isArray(window.attachments)) {
+                window.attachments.forEach(att => {
+                    if (att.type === 'pdf' && att.url) {
+                        addFileToList(cleanUrl(att.url));
+                    }
+                });
+            }
+        } catch(e) {}
+    }
+
+    // 初始化运行
+    window.addEventListener('load', () => {
+        scanWindowConfig();
+        scanStaticLinks();
+        // 学习通部分课件是延迟加载，设置一个定时扫描辅助
+        setTimeout(() => {
+            scanWindowConfig();
+            scanStaticLinks();
+        }, 3000);
+    });
+
+})();
+
+
